@@ -125,7 +125,7 @@ class PresenceWorker(QThread):
                         result = media_loop.run_until_complete(
                             stations.read(self._ynison_token, settings, result)
                         )
-                        self._station_info = (stations.devices, stations.state)
+                        self._station_info = (stations.devices, stations.state, dict(stations.connections))
                         self._station_playing = stations.playing_devices
                         corrected = result.media.identity if result.pause_corrected else None
                         if corrected and corrected != last_corrected:

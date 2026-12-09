@@ -2,6 +2,9 @@
 
 STRINGS = {
     "stations.title": "Yandex Stations",
+    "stations.connecting": "Connecting…",
+    "stations.disconnected": "Not connected",
+    "stations.connected": "Connected",
     "stations.playing": "Playing now",
     "stations.hint": "Connect your computer and Yandex Stations to the same local network.",
 

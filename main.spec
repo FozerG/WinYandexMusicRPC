@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 import PyQt6
@@ -34,16 +35,23 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+portable = '--portable' in sys.argv
+name = 'WinYandexMusicRPC'
+if portable:
+    with open('pyproject.toml', 'rb') as project:
+        version = tomllib.load(project)['project']['version']
+    name = f'{name}_Portable_{version}'
+
 exe = EXE(
     pyz,
     a.scripts,
-    [],
-    name='WinYandexMusicRPC',
+    *([a.binaries, a.datas] if portable else []),
+    name=name,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    exclude_binaries=True,
+    exclude_binaries=not portable,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
@@ -54,11 +62,12 @@ exe = EXE(
     entitlements_file=None,
     icon=['assets\\YMRPC_ico.ico'],
 )
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    name='WinYandexMusicRPC-gui',
-    strip=False,
-    upx=True
-)
+if not portable:
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        name='WinYandexMusicRPC-gui',
+        strip=False,
+        upx=True
+    )

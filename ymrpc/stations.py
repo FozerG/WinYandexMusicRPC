@@ -7,7 +7,7 @@ import math
 import re
 import ssl
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -34,6 +34,8 @@ class Station:
     name: str
     room: str = ""
     model: str = ""
+    addresses: tuple[str, ...] = ()
+    certificate: bytes = field(default=b"", repr=False)
 
 
 def local_address(value: str) -> str:
@@ -70,9 +72,19 @@ def load_stations(token):
         extra = metadata.get(d["id"], {})
         if extra and not extra.get("type", "").startswith("devices.types.smart_speaker"):
             continue
+        certificate = b""
+        security = (d.get("glagol") or {}).get("security") or {}
+        with contextlib.suppress(ValueError, TypeError):
+            certificate = ssl.PEM_cert_to_DER_cert((security.get("server_certificate") or "").strip())
+        addresses = []
+        for value in (d.get("networkInfo") or {}).get("ip_addresses") or ():
+            if isinstance(value, str) and certificate:
+                with contextlib.suppress(ValueError):
+                    addresses.append(local_address(value))
         stations.append(Station(
             d["id"], platform, extra.get("name") or d.get("name") or platform,
             rooms.get(extra.get("room"), ""), (extra.get("device_info") or {}).get("model", ""),
+            tuple(addresses), certificate,
         ))
     return tuple(sorted(stations, key=lambda d: d.device_id))
 
@@ -128,6 +140,7 @@ class StationSources:
         self._resolving = set()
         self._tasks = {}
         self._snapshots = {}
+        self.connections = {}
         self._catalog = None
         self._next_catalog = 0
         self._selected = ""
@@ -168,19 +181,20 @@ class StationSources:
             pref = preferences.get(device.device_id, StationPreference(device.device_id))
             if not pref.enabled:
                 continue
-            address = self._addresses.get(device.device_id, "")
-            if address:
-                with contextlib.suppress(ValueError):
-                    wanted[device.device_id] = (device, local_address(address))
-        for device_id, (address, task) in list(self._tasks.items()):
-            if device_id not in wanted or wanted[device_id][1] != address:
+            discovered = self._addresses.get(device.device_id)
+            addresses = tuple(dict.fromkeys((*device.addresses, *((discovered,) if discovered else ()))))
+            if addresses:
+                wanted[device.device_id] = (device, addresses)
+        for device_id, (target, task) in list(self._tasks.items()):
+            if wanted.get(device_id) != target:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 self._tasks.pop(device_id)
-                self._snapshots.pop(device_id, None)
-        for device_id, (device, address) in wanted.items():
+                self.connections.pop(device_id, None)
+        for device_id, target in wanted.items():
             if device_id not in self._tasks:
-                self._tasks[device_id] = (address, asyncio.create_task(self._listen(device, address)))
+                self.connections[device_id] = "connecting"
+                self._tasks[device_id] = (target, asyncio.create_task(self._listen(*target)))
         candidates = {}
         known = {d.device_id for d in self.devices} | set(preferences)
         if cloud.media and cloud.device_id not in known:
@@ -234,13 +248,16 @@ class StationSources:
         except (OSError, ValueError, AttributeError):
             pass
 
-    async def _listen(self, device, address):
+    async def _listen(self, device, addresses):
         delay = 1
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.check_hostname = False
         tls.verify_mode = ssl.CERT_NONE
-        host = f"[{address}]" if ":" in address else address
+        index = 0
         while True:
+            address = addresses[index]
+            host = f"[{address}]" if ":" in address else address
+            self.connections[device.device_id] = "connecting"
             try:
                 query = urlencode({"device_id": device.device_id, "platform": device.platform})
                 response = await asyncio.to_thread(
@@ -250,6 +267,11 @@ class StationSources:
                 async with connect(f"wss://{host}:1961", ssl=tls, proxy=None,
                                    open_timeout=5, close_timeout=2, ping_interval=10,
                                    ping_timeout=10, max_size=2**20, logger=wire_logger) as ws:
+                    if device.certificate:
+                        peer = ws.transport.get_extra_info("ssl_object").getpeercert(binary_form=True)
+                        if peer != device.certificate:
+                            raise ssl.SSLError("Station certificate mismatch")
+
                     async def send(command, conversation_token=conversation_token):
                         await ws.send(json.dumps({
                             "conversationToken": conversation_token, "id": str(uuid4()),
@@ -270,6 +292,7 @@ class StationSources:
                             snapshot = parse_state(device, data["state"])
                             last_state = time.monotonic()
                             self._snapshots[device.device_id] = (snapshot, last_state)
+                            self.connections[device.device_id] = "connected"
                             delay = 1
                         if time.monotonic() - last_state >= STALE_AFTER:
                             raise TimeoutError("Station state expired")
@@ -279,8 +302,11 @@ class StationSources:
                 logger.debug("Station connection interrupted (%s)", type(error).__name__)
             finally:
                 self._snapshots.pop(device.device_id, None)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 30)
+            index = (index + 1) % len(addresses)
+            if index == 0:
+                self.connections[device.device_id] = "disconnected"
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
 
     async def close(self):
         tasks = [task for _, task in self._tasks.values()] + list(self._resolving)

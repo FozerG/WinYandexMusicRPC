@@ -2,6 +2,9 @@
 
 STRINGS = {
     "stations.title": "Яндекс Станции",
+    "stations.connecting": "Подключение…",
+    "stations.disconnected": "Нет подключения",
+    "stations.connected": "Подключено",
     "stations.playing": "Сейчас играет",
     "stations.hint": "Компьютер и Яндекс Станции должны быть подключены к одной локальной сети.",
 

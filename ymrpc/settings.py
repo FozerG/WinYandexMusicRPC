@@ -898,7 +898,7 @@ class SettingsDialog(RoundedDialog):
     def _show_account_info(self):
         MessageDialog(self, tr("account.why_title"), tr("account.help"), rich_text=True).exec()
 
-    def _set_stations(self, devices, state, playing=()):
+    def _set_stations(self, devices, state, connections, playing=()):
         self.station_hint.setText(tr("stations." + state))
         self.station_hint.setVisible(state != "ready")
         self.station_network_hint.setVisible(
@@ -937,10 +937,11 @@ class SettingsDialog(RoundedDialog):
                 badge_layout = QHBoxLayout(badge)
                 badge_layout.setContentsMargins(0, 0, 0, 0)
                 badge_layout.setSpacing(5)
-                bars = IconLabel(QIcon(str(resource_path("equalizer.svg"))), 16)
-                bars.setFixedSize(16, 16)
-                badge_layout.addWidget(bars)
-                badge_layout.addWidget(self._translated_label("stations.playing", "stationPlaying"))
+                indicator = IconLabel(QIcon(), 16)
+                indicator.setFixedSize(16, 16)
+                badge_layout.addWidget(indicator)
+                status_label = self._label("", "stationStatus")
+                badge_layout.addWidget(status_label)
                 title_row.addWidget(badge)
                 title_row.addStretch()
                 text.addLayout(title_row)
@@ -957,10 +958,32 @@ class SettingsDialog(RoundedDialog):
                 layout.addLayout(row)
                 self.station_rows.addWidget(container)
                 self._station_widgets[device.device_id] = (toggle, container)
-                self._station_badges[device.device_id] = badge
+                self._station_badges[device.device_id] = (badge, indicator, status_label)
+                toggle.toggled.connect(badge.hide)
                 toggle.toggled.connect(self._save)
-        for device_id, badge in self._station_badges.items():
-            badge.setVisible(device_id in playing and self._station_widgets[device_id][0].isChecked())
+        for device_id, (badge, indicator, label) in self._station_badges.items():
+            enabled = self._station_widgets[device_id][0].isChecked()
+            badge.setVisible(enabled)
+            if not enabled:
+                continue
+            status = connections.get(device_id, "disconnected")
+            if status == "connected" and device_id in playing:
+                status = "playing"
+            if indicator.property("stationState") != status:
+                indicator.setProperty("stationState", status)
+                asset = {"playing": "equalizer.svg", "connected": "wifi-green.svg"}.get(
+                    status, "wifi-gray.svg"
+                )
+                indicator.icon = QIcon(str(resource_path(asset)))
+                indicator.update()
+                label.setObjectName("stationPlaying" if status == "playing" else "stationStatus")
+                label.style().unpolish(label)
+                label.style().polish(label)
+            description = tr("stations." + status)
+            indicator.setToolTip(description)
+            indicator.setAccessibleName(description)
+            label.setText(description)
+            label.setVisible(status != "connected")
 
     def _station_preferences(self):
         preferences = {p.device_id: p for p in self.config.settings.stations}
