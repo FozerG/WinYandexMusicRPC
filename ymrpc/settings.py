@@ -308,6 +308,7 @@ class SettingsDialog(RoundedDialog):
         summary_row = QHBoxLayout()
         summary_row.setSpacing(16)
         self.summary_cover = CoverArt(size=52)
+        self.cover.image_changed.connect(self.summary_cover.set_image)
         summary_row.addWidget(self.summary_cover)
         summary_text = QVBoxLayout()
         summary_text.setSpacing(4)
@@ -776,7 +777,6 @@ class SettingsDialog(RoundedDialog):
             }.get(upload_state, "#9898a3") + ";")
         cover_url = track.cover if track else fallback.url
         self.cover.set_url(cover_url)
-        self.summary_cover.set_url(cover_url)
         payload = {}
         if media:
             displayed = track or Track(

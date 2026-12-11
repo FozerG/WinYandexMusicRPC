@@ -1,4 +1,6 @@
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QUrl
+from time import monotonic
+
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QCursor,
@@ -30,6 +32,8 @@ from PyQt6.QtWidgets import (
 
 
 class CoverArt(QLabel):
+    image_changed = pyqtSignal(QPixmap)
+
     def __init__(self, parent=None, *, size=80, circular=False, placeholder="♪",
                  hide_until_loaded=False, placeholder_size=36):
         super().__init__(parent)
@@ -49,6 +53,7 @@ class CoverArt(QLabel):
         self._network = QNetworkAccessManager(self)
         self._reply = None
         self._url = None
+        self._retry_at = None
 
     def set_playback(self, state):
         if state != self._playback:
@@ -56,16 +61,13 @@ class CoverArt(QLabel):
             self.update()
 
     def set_url(self, url):
-        if self._url == url:
+        if self._url == url and (self._retry_at is None or monotonic() < self._retry_at):
             return
         self._url = url
         if self._reply:
             self._reply.abort()
-        self._image = QPixmap()
-        self.clear()
-        self.setText(self._placeholder)
-        if self._hide_until_loaded:
-            self.hide()
+        self._retry_at = None
+        self.set_image(QPixmap())
         if not url or QUrl(url).scheme() != "https":
             return
         request = QNetworkRequest(QUrl(url))
@@ -78,17 +80,29 @@ class CoverArt(QLabel):
         reply.finished.connect(lambda: self._finished(reply, url))
 
     def _finished(self, reply, url):
-        if self._url == url and reply.error() == QNetworkReply.NetworkError.NoError:
+        if self._reply is reply and self._url == url:
             pixmap = QPixmap()
-            if pixmap.loadFromData(reply.readAll()):
-                self._image = pixmap
-                self.setText("")
-                if self._hide_until_loaded:
-                    self.show()
-                self.update()
+            if reply.error() == QNetworkReply.NetworkError.NoError:
+                if pixmap.loadFromData(reply.readAll()):
+                    self.set_image(pixmap)
+            elif reply.error() in (
+                QNetworkReply.NetworkError.TimeoutError,
+                QNetworkReply.NetworkError.TemporaryNetworkFailureError,
+                QNetworkReply.NetworkError.RemoteHostClosedError,
+                QNetworkReply.NetworkError.HostNotFoundError,
+            ):
+                self._retry_at = monotonic() + 10
         if self._reply is reply:
             self._reply = None
         reply.deleteLater()
+
+    def set_image(self, pixmap):
+        self._image = pixmap
+        self.setText(self._placeholder if pixmap.isNull() else "")
+        if self._hide_until_loaded:
+            self.setVisible(not pixmap.isNull())
+        self.update()
+        self.image_changed.emit(pixmap)
 
     def paintEvent(self, event):
         dpr = self.devicePixelRatioF()
