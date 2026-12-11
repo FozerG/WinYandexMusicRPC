@@ -2,10 +2,11 @@ import asyncio
 import json
 import logging
 import struct
+import sys
 import time
 
 import pypresence
-from pypresence.exceptions import DiscordError, DiscordNotFound, InvalidPipe
+from pypresence.exceptions import ConnectionTimeout, DiscordError, DiscordNotFound, InvalidPipe
 from pypresence.utils import get_ipc_path
 
 logger = logging.getLogger(__name__)
@@ -14,11 +15,30 @@ logger = logging.getLogger(__name__)
 class ProfilePresence(pypresence.Presence):
     """Retain the public profile from the local IPC READY handshake."""
 
+    async def _connect_ipc(self):
+        if sys.platform != "win32":
+            path = get_ipc_path(self.pipe)
+            if not path:
+                raise DiscordNotFound
+            await self.create_reader_writer(path)
+            return
+
+        # Phoenix accepts duplex IPC connections but the library's read-only probe can fail.
+        last_error = None
+        for slot in range(10) if self.pipe is None else (self.pipe,):
+            try:
+                await self.create_reader_writer(rf"\\.\pipe\discord-ipc-{slot}")
+                return
+            except InvalidPipe:
+                continue
+            except (PermissionError, ConnectionTimeout) as error:
+                last_error = error
+        if last_error is not None:
+            raise last_error
+        raise DiscordNotFound
+
     async def handshake(self):
-        path = get_ipc_path(self.pipe)
-        if not path:
-            raise DiscordNotFound
-        await self.create_reader_writer(path)
+        await self._connect_ipc()
         self.send_data(0, {"v": 1, "client_id": self.client_id})
         opcode, size = struct.unpack("<ii", await self.sock_reader.readexactly(8))
         if size < 0 or size > 1_000_000:
