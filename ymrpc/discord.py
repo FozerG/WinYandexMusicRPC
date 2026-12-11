@@ -81,8 +81,17 @@ class DiscordConnection:
                 self._profile_changed({"connected": True, **getattr(self._rpc, "user", {})})
                 logger.info("Connected to Discord")
             self._loop.run_until_complete(asyncio.sleep(0))
-            if self._rpc.sock_reader is not None and self._rpc.sock_reader.at_eof():
+            reader = self._rpc.sock_reader
+            writer = self._rpc.sock_writer
+            if reader is not None and reader.exception() is not None:
+                raise reader.exception()
+            if writer.is_closing() or (reader is not None and reader.at_eof()):
                 raise BrokenPipeError("Discord closed the IPC connection")
+            if sys.platform == "win32":
+                from win32pipe import PeekNamedPipe
+
+                # EOF may stay hidden behind unread frames while the activity is unchanged.
+                PeekNamedPipe(writer.get_extra_info("pipe").fileno(), 0)
             if self._equivalent(payload):
                 return True
             if payload is None:
