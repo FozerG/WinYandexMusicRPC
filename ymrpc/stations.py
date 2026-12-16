@@ -25,6 +25,16 @@ wire_logger = logging.getLogger(__name__ + ".wire")
 wire_logger.disabled = True
 SERVICE = "_yandexio._tcp.local."
 STALE_AFTER = 20
+SHUTDOWN_TIMEOUT = 3
+
+
+async def _close_discovery(browser, discovery):
+    try:
+        if browser:
+            await browser.async_cancel()
+    finally:
+        if discovery:
+            await discovery.async_close()
 
 
 @dataclass(frozen=True)
@@ -131,6 +141,10 @@ def parse_state(device: Station, state: dict) -> YnisonSnapshot:
 
 class StationSources:
     def __init__(self):
+        self._closing = set()
+        self._reset()
+
+    def _reset(self):
         self.devices = ()
         self.state = "loading"
         self._token = None
@@ -185,12 +199,15 @@ class StationSources:
             addresses = tuple(dict.fromkeys((*device.addresses, *((discovered,) if discovered else ()))))
             if addresses:
                 wanted[device.device_id] = (device, addresses)
+        retired = []
         for device_id, (target, task) in list(self._tasks.items()):
             if wanted.get(device_id) != target:
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                retired.append(task)
                 self._tasks.pop(device_id)
                 self.connections.pop(device_id, None)
+                self._snapshots.pop(device_id, None)
+        await self._retire(retired)
         for device_id, target in wanted.items():
             if device_id not in self._tasks:
                 self.connections[device_id] = "connecting"
@@ -230,12 +247,15 @@ class StationSources:
     def _discover(self, zeroconf, service_type, name, state_change):
         if state_change == ServiceStateChange.Removed:
             return
+        if self._discovery is None or zeroconf is not self._discovery.zeroconf:
+            return
         task = asyncio.create_task(self._resolve(service_type, name))
         self._resolving.add(task)
         task.add_done_callback(self._resolving.discard)
 
     async def _resolve(self, service_type, name):
         try:
+            addresses = self._addresses
             info = AsyncServiceInfo(service_type, name)
             if not await info.async_request(self._discovery.zeroconf, 3000):
                 return
@@ -243,12 +263,13 @@ class StationSources:
             platform = info.properties.get(b"platform", b"").decode()
             for address in info.parsed_addresses(IPVersion.V4Only):
                 if device_id and platform:
-                    self._addresses[device_id] = local_address(address)
+                    addresses[device_id] = local_address(address)
                     break
         except (OSError, ValueError, AttributeError):
             pass
 
     async def _listen(self, device, addresses):
+        task = asyncio.current_task()
         delay = 1
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.check_hostname = False
@@ -281,12 +302,16 @@ class StationSources:
                     last_state = time.monotonic()
                     while True:
                         try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                            # Keep recv in this task so a concurrent message can't mask cancellation.
+                            async with asyncio.timeout(5):
+                                raw = await ws.recv()
                         except TimeoutError:
                             if time.monotonic() - last_state >= STALE_AFTER:
                                 raise TimeoutError("Station state expired") from None
                             await send("ping")
                             continue
+                        if task.cancelling():
+                            return
                         data = json.loads(raw)
                         if isinstance(data.get("state"), dict):
                             snapshot = parse_state(device, data["state"])
@@ -296,17 +321,35 @@ class StationSources:
                             delay = 1
                         if time.monotonic() - last_state >= STALE_AFTER:
                             raise TimeoutError("Station state expired")
-            except asyncio.CancelledError:
-                raise
             except Exception as error:
                 logger.debug("Station connection interrupted (%s)", type(error).__name__)
-            finally:
-                self._snapshots.pop(device.device_id, None)
+            # A late disconnect must not clear the replacement listener's state.
+            if task.cancelling():
+                return
+            self._snapshots.pop(device.device_id, None)
             index = (index + 1) % len(addresses)
             if index == 0:
                 self.connections[device.device_id] = "disconnected"
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
+
+    def _finished(self, task):
+        self._closing.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            logger.warning("Station cleanup failed (%s)", type(error).__name__)
+
+    async def _retire(self, tasks):
+        if not tasks:
+            return
+        for task in tasks:
+            task.add_done_callback(self._finished)
+        # wait_for would also wait for unresponsive tasks to finish cancelling.
+        _, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_TIMEOUT)
+        if pending:
+            logger.warning("Station shutdown timed out with %d pending tasks", len(pending))
+            self._closing.update(pending)
+            for task in pending:
+                task.cancel()
 
     async def close(self):
         tasks = [task for _, task in self._tasks.values()] + list(self._resolving)
@@ -314,9 +357,7 @@ class StationSources:
             tasks.append(self._catalog)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if self._browser:
-            await self._browser.async_cancel()
-        if self._discovery:
-            await self._discovery.async_close()
-        self.__init__()
+        if self._browser or self._discovery:
+            tasks.append(asyncio.create_task(_close_discovery(self._browser, self._discovery)))
+        self._reset()
+        await self._retire(tasks)
